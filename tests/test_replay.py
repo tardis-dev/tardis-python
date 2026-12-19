@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import importlib
+import json
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from aiohttp.test_utils import TestServer
 from tardis_dev import Channel, replay
 from tardis_dev.replay import (
     CachedSlice,
+    Response,
     SliceDownloadResult,
     _fetch_data_to_replay,
     _format_replay_query_date,
@@ -20,6 +22,7 @@ from tardis_dev.replay import (
     _get_slice_cache_path,
     _serialize_filters,
 )
+from tests.http_test_server import HttpResponse, serve_http
 
 replay_module = importlib.import_module("tardis_dev.replay")
 
@@ -721,3 +724,75 @@ async def test_replay_wakes_consumer_for_interior_slice_before_fetch_finishes(tm
         await asyncio.wait_for(run_replay(), timeout=5)
 
     assert sequences == [0, 1, 2, 3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", ["gzip", "zstd"])
+@pytest.mark.parametrize("decode_response", [True, False])
+async def test_replay_scoped_disconnect_markers(tmp_path: Path, compression: str, decode_response: bool):
+    marker_with_reason = (
+        '{"tardisType":"disconnect","reason":"sequence_gap",'
+        '"scope":[{"channels":["trades-all"],"symbols":["INJ-USDT-SWAP"]}]}'
+    )
+    marker_without_reason = '{"tardisType":"disconnect","scope":[{"channels":["trades"],"symbols":["MANTA_USDT"]}]}'
+    trade = '{"arg":{"channel":"trades-all"},"data":[{"instId":"INJ-USDT-SWAP","px":"18.3","sz":"1"}]}'
+    ts = [f"2026-12-14T00:00:0{i}.3020500Z" for i in range(6)]
+    raw_slice = (
+        f"{ts[0]} {marker_with_reason}\n" "\n" "\n" f"{ts[3]} {marker_without_reason}\n" "\n" f"{ts[5]} {trade}\n"
+    ).encode("utf-8")
+    body = zstandard.ZstdCompressor().compress(raw_slice) if compression == "zstd" else gzip.compress(raw_slice)
+    headers = {"Content-Encoding": compression, "X-Slice-Size": "1", "X-Suggested-Slice-Size": "1"}
+
+    async with serve_http([HttpResponse(body=body, headers=headers), HttpResponse(body=body, headers=headers)]) as (
+        endpoint,
+        _,
+    ):
+        without_disconnects = [
+            item
+            async for item in replay(
+                exchange="okex-swap",
+                from_date="2026-12-14T00:00:00.000Z",
+                to_date="2026-12-14T00:01:00.000Z",
+                endpoint=endpoint,
+                cache_dir=str(tmp_path / "no-disconnects"),
+                compression=compression,
+                decode_response=decode_response,
+                with_disconnects=False,
+            )
+        ]
+        with_disconnects = [
+            item
+            async for item in replay(
+                exchange="okex-swap",
+                from_date="2026-12-14T00:00:00.000Z",
+                to_date="2026-12-14T00:01:00.000Z",
+                endpoint=endpoint,
+                cache_dir=str(tmp_path / "with-disconnects"),
+                compression=compression,
+                decode_response=decode_response,
+                with_disconnects=True,
+            )
+        ]
+
+    if decode_response:
+        assert without_disconnects == [
+            Response(datetime.fromisoformat("2026-12-14T00:00:05.302050"), json.loads(trade)),
+        ]
+        assert with_disconnects == [
+            Response(datetime.fromisoformat("2026-12-14T00:00:00.302050"), json.loads(marker_with_reason)),
+            None,
+            Response(datetime.fromisoformat("2026-12-14T00:00:03.302050"), json.loads(marker_without_reason)),
+            None,
+            Response(datetime.fromisoformat("2026-12-14T00:00:05.302050"), json.loads(trade)),
+        ]
+    else:
+        assert without_disconnects == [
+            Response(ts[5].encode("utf-8"), (trade + "\n").encode("utf-8")),
+        ]
+        assert with_disconnects == [
+            Response(ts[0].encode("utf-8"), (marker_with_reason + "\n").encode("utf-8")),
+            None,
+            Response(ts[3].encode("utf-8"), (marker_without_reason + "\n").encode("utf-8")),
+            None,
+            Response(ts[5].encode("utf-8"), (trade + "\n").encode("utf-8")),
+        ]
