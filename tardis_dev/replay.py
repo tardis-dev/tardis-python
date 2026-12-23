@@ -21,7 +21,7 @@ from tardis_dev.channel import Channel
 logger = logging.getLogger(__name__)
 
 DATE_MESSAGE_SPLIT_INDEX = 28
-# A recorded line that marks a restart of the streams in its `scope`, or of every stream when it has none.
+# Start of a message that marks a restart of the streams in its `scope`, or of every stream when it has none.
 DISCONNECT_MARKER_PREFIX = b'{"tardisType":"disconnect"'
 ReplayCompression = Literal["gzip", "zstd"]
 DEFAULT_DATA_FEED_SLICE_SIZE = 1

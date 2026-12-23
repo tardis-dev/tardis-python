@@ -727,15 +727,12 @@ async def test_replay_wakes_consumer_for_interior_slice_before_fetch_finishes(tm
 @pytest.mark.asyncio
 async def test_replay_returns_disconnect_markers_only_when_requested(monkeypatch, tmp_path: Path):
     slice_path = tmp_path / "slice.json.gz"
-    scoped = {
-        "tardisType": "disconnect",
-        "reason": "sequence_gap",
-        "scope": [{"channels": ["trade"], "symbols": ["BTCUSD"]}],
-    }
+    scoped = {"tardisType": "disconnect", "scope": [{"channels": ["trade"], "symbols": ["BTCUSD"]}]}
     bare = {"tardisType": "disconnect"}
     trade = {"table": "trade", "data": [{"symbol": "BTCUSD"}]}
-    lines = [json.dumps(message, separators=(",", ":")) for message in (scoped, trade, bare)]
-    slice_path.write_bytes(gzip.compress("".join(f"2019-05-01T00:00:00.0000000Z {line}\n" for line in lines).encode()))
+    with gzip.open(slice_path, "wt") as file:
+        for message in (None, None, scoped, None, trade, bare):
+            file.write(f"2019-05-01T00:00:00.0000000Z {json.dumps(message, separators=(',', ':'))}\n" if message else "\n")
 
     async def fake_fetch_data_to_replay(**kwargs):
         _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), slice_path)
@@ -743,7 +740,8 @@ async def test_replay_returns_disconnect_markers_only_when_requested(monkeypatch
     monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
 
     async def messages(**options):
-        return [r.message async for r in replay(LIVE_REPLAY_EXCHANGE, LIVE_REPLAY_FROM, LIVE_REPLAY_TO, **options)]
+        replayed = replay(LIVE_REPLAY_EXCHANGE, LIVE_REPLAY_FROM, LIVE_REPLAY_TO, **options)
+        return [response and response.message async for response in replayed]
 
     assert await messages() == [trade]
-    assert await messages(with_disconnects=True) == [scoped, trade, bare]
+    assert await messages(with_disconnects=True) == [None, scoped, None, trade, bare]
