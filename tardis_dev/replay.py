@@ -306,7 +306,9 @@ async def _fetch_slice_if_not_cached(
         cached_slice_path = (
             cache_zstd_path
             if os.path.isfile(cache_zstd_path)
-            else cache_gzip_path if os.path.isfile(cache_gzip_path) else None
+            else cache_gzip_path
+            if os.path.isfile(cache_gzip_path)
+            else None
         )
         if cached_slice_path is not None:
             replay_cached_slices[slice_date] = CachedSlice(cached_slice_path, requested_slice_size)

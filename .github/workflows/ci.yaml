@@ -38,7 +38,7 @@ jobs:
         run: uv sync --locked --group dev
 
       - name: Check Code Format
-        run: uv run black --check tardis_dev tests
+        run: uv run ruff format --check tardis_dev tests
 
       - name: Run Tests
         run: uv run pytest tests/ -q -m "not live"

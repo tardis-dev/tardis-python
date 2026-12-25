@@ -2,7 +2,7 @@
 
 [![PyPi](https://img.shields.io/pypi/v/tardis-dev.svg)](https://pypi.org/project/tardis-dev/)
 [![Python](https://img.shields.io/pypi/pyversions/tardis-dev.svg)](https://pypi.org/project/tardis-dev/)
-<a href="https://github.com/psf/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
 <br/>
 
@@ -66,7 +66,7 @@ This repository uses [`uv`](https://docs.astral.sh/uv/) for dependency managemen
 
 ```bash
 uv sync --locked --group dev
-uv run black --check tardis_dev tests
+uv run ruff format --check tardis_dev tests
 uv run pytest tests/ -q -m "not live"
 uv build --no-sources
 ```
