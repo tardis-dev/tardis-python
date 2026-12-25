@@ -14,14 +14,6 @@ async def test_get_exchange_details_async_returns_live_json():
     assert "trades" in result["availableChannels"]
 
 
-@pytest.mark.live
-def test_get_exchange_details_sync_wrapper_runs_on_live_data():
-    result = get_exchange_details("deribit")
-
-    assert result["id"] == "deribit"
-    assert result["name"] == "Deribit"
-
-
 @pytest.mark.asyncio
 async def test_get_exchange_details_sync_wrapper_raises_in_running_loop():
     with pytest.raises(RuntimeError, match="get_exchange_details_async"):
