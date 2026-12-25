@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from itertools import islice
 from time import time
-from typing import Callable, Iterable, Literal, Optional, Sequence
+from typing import Callable, Literal, Optional, Sequence
 
 import dateutil.parser
 
@@ -121,23 +121,6 @@ async def download_datasets_async(
             verify_md5=verify_md5,
         )
 
-        async def download_batch(files: Iterable[tuple[str, str, datetime]]):
-            pending = set()
-            try:
-                for symbol, data_type, date in files:
-                    while len(pending) >= concurrency:
-                        done, waiting = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                        for task in done:
-                            task.result()
-                        pending = waiting
-                    pending.add(asyncio.create_task(download(symbol=symbol, data_type=data_type, date=date)))
-                await asyncio.gather(*pending)
-            except BaseException:
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                raise
-
         # Custom names and symbols that sanitize to the same filename need ordered writes.
         if (
             concurrent_symbols
@@ -179,9 +162,24 @@ async def download_datasets_async(
                         symbol=symbol, data_type=data_type, date=start_date + timedelta(days=days_count_to_fetch - 1)
                     )
                 await download(symbol=symbol, data_type=data_type, date=start_date)
-                await download_batch(
-                    (symbol, data_type, start_date + timedelta(days=offset)) for offset in range(1, days_count_to_fetch - 1)
-                )
+
+                pending = set()
+                try:
+                    for offset in range(1, days_count_to_fetch - 1):
+                        while len(pending) >= concurrency:
+                            done, waiting = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                            for task in done:
+                                task.result()
+                            pending = waiting
+                        date = start_date + timedelta(days=offset)
+                        pending.add(asyncio.create_task(download(symbol=symbol, data_type=data_type, date=date)))
+                    await asyncio.gather(*pending)
+                except BaseException:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    raise
+
                 logger.debug(
                     "download finished for %s %s %s from %s to %s in %.2fs",
                     exchange,
