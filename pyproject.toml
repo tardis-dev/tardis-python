@@ -4,6 +4,7 @@ target-version = ["py311"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not live'"
 markers = [
     "live: tests that call live tardis.dev endpoints",
 ]

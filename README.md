@@ -67,7 +67,8 @@ This repository uses [`uv`](https://docs.astral.sh/uv/) for dependency managemen
 ```bash
 uv sync --locked --group dev
 uv run black --check tardis_dev tests
-uv run pytest tests/ -q -m "not live"
+uv run pytest           # offline suite (skips @pytest.mark.live by default)
+uv run pytest -m live   # optional live tests against tardis.dev endpoints
 uv build --no-sources
 ```
 
