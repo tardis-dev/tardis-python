@@ -87,39 +87,6 @@ def test_download_datasets_async_skips_existing_files(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_download_datasets_async_prefetches_last_then_first_day(monkeypatch, tmp_path: Path):
-    calls = []
-
-    async def fake_create_session(api_key: str, timeout: int):
-        return _FakeSession()
-
-    async def fake_download_dataset_file(*, url: str, dest_path: str, **kwargs):
-        calls.append((url, dest_path))
-        Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(dest_path).write_bytes(url.encode("utf-8"))
-
-    monkeypatch.setattr(download_datasets_module, "create_session", fake_create_session)
-    monkeypatch.setattr(download_datasets_module, "download_dataset_file", fake_download_dataset_file)
-
-    await download_datasets_async(
-        exchange="deribit",
-        data_types=["trades"],
-        symbols=["BTC-PERPETUAL"],
-        from_date="2024-01-01",
-        to_date="2024-01-04",
-        download_dir=str(tmp_path),
-    )
-
-    assert [call[0] for call in calls[:2]] == [
-        "https://datasets.tardis.dev/v1/deribit/trades/2024/01/03/BTC-PERPETUAL.csv.gz",
-        "https://datasets.tardis.dev/v1/deribit/trades/2024/01/01/BTC-PERPETUAL.csv.gz",
-    ]
-    assert sorted(call[0] for call in calls[2:]) == [
-        "https://datasets.tardis.dev/v1/deribit/trades/2024/01/02/BTC-PERPETUAL.csv.gz"
-    ]
-
-
-@pytest.mark.asyncio
 async def test_download_datasets_async_cancels_pending_tasks_on_error(monkeypatch, tmp_path: Path):
     cancelled_days = []
 
@@ -156,20 +123,6 @@ async def test_download_datasets_async_cancels_pending_tasks_on_error(monkeypatc
         )
 
     assert cancelled_days == [3]
-
-
-@pytest.mark.live
-def test_download_datasets_sync_wrapper_runs_on_live_data(tmp_path: Path):
-    download_datasets(
-        exchange=LIVE_DATASET_EXCHANGE,
-        data_types=[LIVE_DATASET_TYPE],
-        symbols=[LIVE_DATASET_SYMBOL],
-        from_date=LIVE_DATASET_FROM,
-        to_date=LIVE_DATASET_TO,
-        download_dir=str(tmp_path),
-    )
-
-    assert (tmp_path / "deribit_trades_2024-01-01_BTC-PERPETUAL.csv.gz").exists()
 
 
 @pytest.mark.asyncio

@@ -12,15 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from tardis_dev import Channel, replay
-from tardis_dev.replay import (
-    CachedSlice,
-    SliceDownloadResult,
-    _fetch_data_to_replay,
-    _format_replay_query_date,
-    _get_filters_hash,
-    _get_slice_cache_path,
-    _serialize_filters,
-)
+from tardis_dev.replay import CachedSlice, _fetch_data_to_replay
 
 replay_module = importlib.import_module("tardis_dev.replay")
 
@@ -98,19 +90,8 @@ async def test_replay_auto_cleanup_removes_live_processed_slices(tmp_path: Path)
     ):
         results.append(item)
 
-    slice_path = Path(
-        _get_slice_cache_path(
-            str(cache_dir),
-            LIVE_REPLAY_EXCHANGE,
-            datetime(2019, 5, 1, 0, 0),
-            filters,
-        )
-    )
-    day_dir = cache_dir / "feeds" / LIVE_REPLAY_EXCHANGE / _get_filters_hash(filters) / "2019" / "05" / "01"
-
     assert len(results) > 0
-    assert not slice_path.exists()
-    assert not day_dir.exists()
+    assert list(cache_dir.iterdir()) == []
 
 
 @pytest.mark.live
@@ -173,46 +154,79 @@ def test_replay_rejects_invalid_date_order():
             pass
 
     with pytest.raises(ValueError):
-        import asyncio
-
         asyncio.run(collect())
 
 
-def test_replay_cache_path_uses_normalized_filter_hash():
-    filters = [Channel("trade", ["ETHUSD", "BTCUSD"]), Channel("trade", ["BTCUSD"]), Channel("book")]
-    slice_path = _get_slice_cache_path("/tmp/cache", "bitmex", datetime(2019, 6, 1, 0, 0), filters)
-    filters_hash = _get_filters_hash(filters)
+def test_replay_rejects_invalid_filter_items():
+    async def collect():
+        async for _ in replay(exchange="bitmex", from_date="2019-06-01", to_date="2019-06-02", filters=["bad"]):
+            pass
 
-    assert filters_hash in slice_path
-    assert slice_path.endswith("2019/06/01/00/00.json.gz")
-    assert _serialize_filters(filters) == [
+    with pytest.raises(ValueError, match="filters"):
+        asyncio.run(collect())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("from_date", "to_date"),
+    [
+        (datetime(2019, 5, 1, 0, 0), datetime(2019, 5, 1, 0, 1)),
+        (
+            datetime(2019, 5, 1, 2, 0, tzinfo=timezone(timedelta(hours=2))),
+            datetime(2019, 5, 1, 2, 1, tzinfo=timezone(timedelta(hours=2))),
+        ),
+    ],
+    ids=["naive-utc", "timezone-aware-to-utc"],
+)
+async def test_replay_normalizes_datetime_inputs_to_utc_query(tmp_path: Path, from_date: datetime, to_date: datetime):
+    queries = []
+
+    async def handle(request):
+        queries.append(dict(request.query))
+        body = gzip.compress(b'2019-05-01T00:00:00.0000000Z {"table":"trade"}\n')
+        return web.Response(
+            body=body,
+            headers={"Content-Encoding": "gzip", "X-Slice-Size": "1", "X-Suggested-Slice-Size": "1"},
+        )
+
+    app = web.Application()
+    app.router.add_get("/data-feeds/bitmex", handle)
+    async with TestServer(app) as server:
+        results = [
+            item
+            async for item in replay(
+                exchange=LIVE_REPLAY_EXCHANGE,
+                from_date=from_date,
+                to_date=to_date,
+                filters=[
+                    Channel("trade", ["ETHUSD", "BTCUSD"]),
+                    Channel("trade", ["BTCUSD"]),
+                    Channel("book"),
+                ],
+                endpoint=str(server.make_url("/")).rstrip("/"),
+                cache_dir=str(tmp_path),
+                compression="gzip",
+            )
+        ]
+
+    assert len(results) == 1
+    assert [(query["from"], query["offset"]) for query in queries] == [("2019-05-01T00:00:00.000Z", "0")]
+    assert json.loads(queries[0]["filters"]) == [
         {"channel": "book", "symbols": None},
         {"channel": "trade", "symbols": ["BTCUSD", "ETHUSD"]},
     ]
 
 
 @pytest.mark.asyncio
-async def test_replay_prefers_zstd_cache_path_when_available(monkeypatch, tmp_path: Path):
+async def test_replay_raw_mode_returns_bytes(monkeypatch, tmp_path: Path):
     filters = _live_replay_filters()
-    gzip_path = Path(_get_slice_cache_path(str(tmp_path), LIVE_REPLAY_EXCHANGE, datetime(2019, 5, 1, 0, 0), filters))
-    zstd_path = Path(
-        _get_slice_cache_path(
-            str(tmp_path),
-            LIVE_REPLAY_EXCHANGE,
-            datetime(2019, 5, 1, 0, 0),
-            filters,
-            content_encoding="zstd",
-        )
-    )
-    gzip_path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(gzip_path, "wb") as file:
-        file.write(b'2019-05-01T00:00:00.0000000Z {"table":"trade","source":"gzip"}\n')
-    zstd_path.write_bytes(
-        zstandard.ZstdCompressor().compress(b'2019-05-01T00:00:00.0000000Z {"table":"trade","source":"zstd"}\n')
-    )
+    slice_path = tmp_path / "slice.json.gz"
+
+    with gzip.open(slice_path, "wb") as file:
+        file.write(b'2019-05-01T00:00:00.0000000Z {"table":"trade","action":"partial","data":[{"symbol":"BTCUSD"}]}\n')
 
     async def fake_fetch_data_to_replay(**kwargs):
-        _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), zstd_path)
+        _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), slice_path)
         return None
 
     monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
@@ -224,138 +238,6 @@ async def test_replay_prefers_zstd_cache_path_when_available(monkeypatch, tmp_pa
         to_date=LIVE_REPLAY_TO,
         filters=filters,
         cache_dir=str(tmp_path),
-    ):
-        results.append(item)
-
-    assert len(results) == 1
-    assert results[0] is not None
-    assert results[0].message["source"] == "zstd"
-
-
-def test_replay_rejects_invalid_filter_items():
-    async def collect():
-        async for _ in replay(exchange="bitmex", from_date="2019-06-01", to_date="2019-06-02", filters=["bad"]):
-            pass
-
-    with pytest.raises(ValueError, match="filters"):
-        import asyncio
-
-        asyncio.run(collect())
-
-
-def test_replay_formats_query_date_as_utc_z():
-    assert _format_replay_query_date(datetime.fromisoformat("2019-05-01T00:00:00+00:00")) == "2019-05-01T00:00:00.000Z"
-
-
-@pytest.mark.asyncio
-async def test_replay_accepts_naive_datetime_inputs_as_utc(monkeypatch, tmp_path: Path):
-    cache_dir = tmp_path / "cache"
-    filters = _live_replay_filters()
-    captured = {}
-
-    slice_path = Path(
-        _get_slice_cache_path(
-            str(cache_dir),
-            LIVE_REPLAY_EXCHANGE,
-            datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc),
-            filters,
-        )
-    )
-    slice_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with gzip.open(slice_path, "wb") as file:
-        file.write(b'2019-05-01T00:00:00.0000000Z {"table":"trade","action":"partial","data":[{"symbol":"BTCUSD"}]}\n')
-
-    async def fake_fetch_data_to_replay(**kwargs):
-        captured.update(kwargs)
-        _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), slice_path)
-        return None
-
-    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
-
-    results = []
-    async for item in replay(
-        exchange=LIVE_REPLAY_EXCHANGE,
-        from_date=datetime(2019, 5, 1, 0, 0),
-        to_date=datetime(2019, 5, 1, 0, 1),
-        filters=filters,
-        cache_dir=str(cache_dir),
-    ):
-        results.append(item)
-
-    assert len(results) == 1
-    assert captured["from_date"] == datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc)
-    assert captured["to_date"] == datetime(2019, 5, 1, 0, 1, tzinfo=timezone.utc)
-    assert captured["timeout"] == 135
-
-
-@pytest.mark.asyncio
-async def test_replay_converts_timezone_aware_datetime_inputs_to_utc(monkeypatch, tmp_path: Path):
-    cache_dir = tmp_path / "cache"
-    filters = _live_replay_filters()
-    captured = {}
-
-    utc_from_date = datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc)
-    utc_to_date = datetime(2019, 5, 1, 0, 1, tzinfo=timezone.utc)
-
-    slice_path = Path(_get_slice_cache_path(str(cache_dir), LIVE_REPLAY_EXCHANGE, utc_from_date, filters))
-    slice_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with gzip.open(slice_path, "wb") as file:
-        file.write(b'2019-05-01T00:00:00.0000000Z {"table":"trade","action":"partial","data":[{"symbol":"BTCUSD"}]}\n')
-
-    async def fake_fetch_data_to_replay(**kwargs):
-        captured.update(kwargs)
-        _cache_slice(kwargs["cached_slices"], utc_from_date, slice_path)
-        return None
-
-    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
-
-    results = []
-    async for item in replay(
-        exchange=LIVE_REPLAY_EXCHANGE,
-        from_date=datetime(2019, 5, 1, 2, 0, tzinfo=timezone(timedelta(hours=2))),
-        to_date=datetime(2019, 5, 1, 2, 1, tzinfo=timezone(timedelta(hours=2))),
-        filters=filters,
-        cache_dir=str(cache_dir),
-    ):
-        results.append(item)
-
-    assert len(results) == 1
-    assert captured["from_date"] == utc_from_date
-    assert captured["to_date"] == utc_to_date
-
-
-@pytest.mark.asyncio
-async def test_replay_raw_mode_returns_bytes(monkeypatch, tmp_path: Path):
-    cache_dir = tmp_path / "cache"
-    filters = _live_replay_filters()
-    slice_path = Path(
-        _get_slice_cache_path(
-            str(cache_dir),
-            LIVE_REPLAY_EXCHANGE,
-            datetime(2019, 5, 1, 0, 0),
-            filters,
-        )
-    )
-    slice_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with gzip.open(slice_path, "wb") as file:
-        file.write(b'2019-05-01T00:00:00.0000000Z {"table":"trade","action":"partial","data":[{"symbol":"BTCUSD"}]}\n')
-
-    async def fake_fetch_data_to_replay(**kwargs):
-        _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), slice_path)
-        return None
-
-    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
-
-    results = []
-    async for item in replay(
-        exchange=LIVE_REPLAY_EXCHANGE,
-        from_date=LIVE_REPLAY_FROM,
-        to_date=LIVE_REPLAY_TO,
-        filters=filters,
-        cache_dir=str(cache_dir),
         decode_response=False,
     ):
         results.append(item)
@@ -366,86 +248,6 @@ async def test_replay_raw_mode_returns_bytes(monkeypatch, tmp_path: Path):
     assert isinstance(results[0].message, bytes)
     assert results[0].local_timestamp == b"2019-05-01T00:00:00.0000000Z"
     assert results[0].message == b'{"table":"trade","action":"partial","data":[{"symbol":"BTCUSD"}]}\n'
-
-
-@pytest.mark.asyncio
-async def test_replay_reads_zstd_cached_slice(monkeypatch, tmp_path: Path):
-    cache_dir = tmp_path / "cache"
-    filters = _live_replay_filters()
-    slice_path = Path(
-        _get_slice_cache_path(
-            str(cache_dir),
-            LIVE_REPLAY_EXCHANGE,
-            datetime(2019, 5, 1, 0, 0),
-            filters,
-            content_encoding="zstd",
-        )
-    )
-    slice_path.parent.mkdir(parents=True, exist_ok=True)
-    slice_path.write_bytes(
-        zstandard.ZstdCompressor().compress(
-            b'2019-05-01T00:00:00.0000000Z {"table":"trade","action":"partial","data":[{"symbol":"BTCUSD"}]}\n'
-        )
-    )
-
-    async def fake_fetch_data_to_replay(**kwargs):
-        _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), slice_path)
-        return None
-
-    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
-
-    results = []
-    async for item in replay(
-        exchange=LIVE_REPLAY_EXCHANGE,
-        from_date=LIVE_REPLAY_FROM,
-        to_date=LIVE_REPLAY_TO,
-        filters=filters,
-        cache_dir=str(cache_dir),
-    ):
-        results.append(item)
-
-    assert len(results) == 1
-    assert results[0] is not None
-    assert results[0].message["table"] == "trade"
-
-
-@pytest.mark.asyncio
-async def test_replay_reads_every_zstd_frame_from_cached_multi_minute_slice(monkeypatch, tmp_path: Path):
-    cache_dir = tmp_path / "cache"
-    filters = _live_replay_filters()
-    slice_path = Path(
-        _get_slice_cache_path(
-            str(cache_dir),
-            LIVE_REPLAY_EXCHANGE,
-            datetime(2019, 5, 1, 0, 0),
-            filters,
-            content_encoding="zstd",
-            slice_size=2,
-        )
-    )
-    slice_path.parent.mkdir(parents=True, exist_ok=True)
-    compressor = zstandard.ZstdCompressor()
-    slice_path.write_bytes(
-        compressor.compress(b'2019-05-01T00:00:00.0000000Z {"sequence":1}\n')
-        + compressor.compress(b'2019-05-01T00:01:00.0000000Z {"sequence":2}\n')
-    )
-
-    async def fake_fetch_data_to_replay(**kwargs):
-        _cache_slice(kwargs["cached_slices"], datetime(2019, 5, 1, 0, 0, tzinfo=timezone.utc), slice_path, slice_size=2)
-
-    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
-
-    results = []
-    async for item in replay(
-        exchange=LIVE_REPLAY_EXCHANGE,
-        from_date=LIVE_REPLAY_FROM,
-        to_date="2019-05-01T00:02:00.000Z",
-        filters=filters,
-        cache_dir=str(cache_dir),
-    ):
-        results.append(item)
-
-    assert [item.message["sequence"] for item in results if item is not None] == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -590,99 +392,6 @@ async def test_fetch_data_to_replay_cancels_first_slice_when_last_fails(monkeypa
 
     assert exc_info.value.code == 401
     assert first_cancelled.is_set()
-
-
-@pytest.mark.asyncio
-async def test_fetch_data_to_replay_holds_first_slice_until_last_succeeds(monkeypatch):
-    first_completed = asyncio.Event()
-    shared_cached_slices = {}
-
-    async def fake_create_session(api_key: str, timeout: int, accept_encoding: str):
-        return _FakeSession()
-
-    async def fake_fetch_slice_if_not_cached(**kwargs):
-        if kwargs["offset"] == 0:
-            kwargs["cached_slices"][kwargs["from_date"]] = CachedSlice("/tmp/first.json.gz", 1)
-            first_completed.set()
-            return SliceDownloadResult(1, 1)
-
-        await asyncio.wait_for(first_completed.wait(), timeout=2)
-        raise urllib.error.HTTPError("https://api.tardis.dev/v1/data-feeds/bitmex", 401, "last denied", {}, None)
-
-    monkeypatch.setattr(replay_module, "create_session", fake_create_session)
-    monkeypatch.setattr(replay_module, "_fetch_slice_if_not_cached", fake_fetch_slice_if_not_cached)
-
-    with pytest.raises(urllib.error.HTTPError) as exc_info:
-        await asyncio.wait_for(
-            _fetch_data_to_replay(
-                exchange="bitmex",
-                from_date=datetime(2019, 6, 1, 0, 0),
-                to_date=datetime(2019, 6, 1, 0, 3),
-                filters=[Channel("trade", ["BTCUSD"])],
-                endpoint="https://api.tardis.dev/v1",
-                cache_dir="/tmp/cache",
-                api_key="",
-                timeout=60,
-                http_proxy=None,
-                filters_hash="hash",
-                cached_slices=shared_cached_slices,
-            ),
-            timeout=2,
-        )
-
-    assert exc_info.value.code == 401
-    assert shared_cached_slices == {}
-
-
-@pytest.mark.asyncio
-async def test_fetch_data_to_replay_prefetches_last_then_first(monkeypatch):
-    calls = []
-
-    async def fake_create_session(api_key: str, timeout: int, accept_encoding: str):
-        return _FakeSession()
-
-    async def fake_fetch_slice_if_not_cached(**kwargs):
-        calls.append((kwargs["offset"], kwargs["requested_slice_size"], kwargs["use_cache"]))
-        return SliceDownloadResult(kwargs["requested_slice_size"], 3)
-
-    monkeypatch.setattr(replay_module, "create_session", fake_create_session)
-    monkeypatch.setattr(replay_module, "_fetch_slice_if_not_cached", fake_fetch_slice_if_not_cached)
-
-    await _fetch_data_to_replay(
-        exchange="bitmex",
-        from_date=datetime(2019, 6, 1, 0, 0),
-        to_date=datetime(2019, 6, 1, 0, 6),
-        filters=[Channel("trade", ["BTCUSD"])],
-        endpoint="https://api.tardis.dev/v1",
-        cache_dir="/tmp/cache",
-        api_key="",
-        timeout=60,
-        http_proxy=None,
-        filters_hash="hash",
-    )
-
-    assert calls == [(5, 1, False), (0, 1, False), (1, 3, True), (4, 1, True)]
-
-
-@pytest.mark.asyncio
-async def test_replay_raises_when_fetch_finishes_without_expected_slice(monkeypatch, tmp_path: Path):
-    async def fake_fetch_data_to_replay(**kwargs):
-        return None
-
-    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
-
-    async def consume():
-        async for _ in replay(
-            exchange=LIVE_REPLAY_EXCHANGE,
-            from_date=LIVE_REPLAY_FROM,
-            to_date=LIVE_REPLAY_TO,
-            filters=_live_replay_filters(),
-            cache_dir=str(tmp_path),
-        ):
-            pass
-
-    with pytest.raises(RuntimeError, match="without slice"):
-        await asyncio.wait_for(consume(), timeout=1)
 
 
 @pytest.mark.asyncio

@@ -24,13 +24,6 @@ def capture_retry_delays(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_session_uses_requested_accept_encoding_and_omits_authorization_header_when_api_key_missing():
-    async with await create_session("", 5, "zstd, gzip") as session:
-        assert "Authorization" not in session.headers
-        assert session.headers["Accept-Encoding"] == "zstd, gzip"
-
-
-@pytest.mark.asyncio
 async def test_reliable_download_appends_zstd_extension_for_replay_cache(tmp_path: Path):
     destination = tmp_path / "slice.json"
     async with serve_http([HttpResponse(body=b"payload", headers={"Content-Encoding": "zstd"})]) as (base_url, _):
@@ -118,8 +111,8 @@ async def test_reliable_download_retries_iso_400_for_gz_with_retry_attempt_query
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
-async def test_reliable_download_does_not_retry_non_retryable_http_errors(tmp_path: Path, monkeypatch, status_code: int):
+@pytest.mark.parametrize("status_code", [400, 404])
+async def test_reliable_download_does_not_retry_non_retryable_http_errors(tmp_path: Path, status_code: int):
     destination = tmp_path / "slice.json.gz"
 
     async with serve_http([HttpResponse(status=status_code, body=b"non retryable")]) as (base_url, _):

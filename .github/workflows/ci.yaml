@@ -23,26 +23,31 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          version: "0.13.5"
-          enable-cache: true
-
       - name: Use Python 3.11
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.5"
+          python-version: "3.11"
+          enable-cache: false
+
       - name: Sync Dependencies
         run: uv sync --locked --group dev
 
-      - name: Check Code Format
-        run: uv run black --check tardis_dev tests
-
-      - name: Run Tests
-        run: uv run pytest tests/ -q -m "not live"
-
-      - name: Run Import Smoke Test
+      - name: Run Format Check, Tests, And Import Smoke Test
         run: |
-          uv run python -c "from tardis_dev import DEFAULT_ENDPOINT, DEFAULT_DATASETS_ENDPOINT, DEFAULT_CACHE_DIR, Channel, Response, replay, download_datasets, download_datasets_async, get_exchange_details, get_exchange_details_async, clear_cache, default_file_name; print('OK')"
+          .venv/bin/black --check tardis_dev tests &
+          format_pid=$!
+          .venv/bin/pytest tests/ -q -m "not live" &
+          test_pid=$!
+          .venv/bin/python -c "from tardis_dev import __version__, DEFAULT_ENDPOINT, DEFAULT_DATASETS_ENDPOINT, DEFAULT_CACHE_DIR, Channel, Response, InstrumentInfo, InstrumentInfoFilter, InstrumentSymbolSelector, InstrumentSymbols, replay, download_datasets, download_datasets_async, get_exchange_details, get_exchange_details_async, get_instrument_info, get_instrument_info_async, find_instrument_symbols, find_instrument_symbols_async, clear_cache, default_file_name; print('OK')" &
+          smoke_pid=$!
+          status=0
+          wait "$format_pid" || status=1
+          wait "$test_pid" || status=1
+          wait "$smoke_pid" || status=1
+          exit "$status"
