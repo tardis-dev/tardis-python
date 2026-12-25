@@ -4,6 +4,7 @@ import importlib
 import gzip
 import os
 import re
+import socket
 import urllib.error
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -427,3 +428,82 @@ async def test_download_datasets_async_preserves_percent_encoded_redirect_url_ac
 
     assert (tmp_path / "hyperliquid_trades_2026-11-01_@107.csv.gz").read_bytes() == dataset
     assert storage_raw_paths == [signed_target] * 3
+
+
+def _spy_aiofiles_writes(monkeypatch) -> list[int]:
+    write_sizes: list[int] = []
+    real_open = http_module.aiofiles.open
+
+    @asynccontextmanager
+    async def counting_open(*args, **kwargs):
+        async with real_open(*args, **kwargs) as file_handle:
+            real_write = file_handle.write
+
+            async def counting_write(data):
+                write_sizes.append(len(data))
+                return await real_write(data)
+
+            file_handle.write = counting_write
+            yield file_handle
+
+    monkeypatch.setattr(http_module.aiofiles, "open", counting_open)
+    return write_sizes
+
+
+async def _stream_range_response(
+    request: web.Request, body: bytes, chunk_size: int, headers: Optional[dict] = None
+) -> web.StreamResponse:
+    start, end = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", request.headers["Range"]).groups())
+    if start >= len(body):
+        return web.Response(status=416)
+    last_byte = min(end, len(body) - 1)
+    payload = body[start : last_byte + 1]
+    sock = request.transport.get_extra_info("socket")
+    if sock is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    response = web.StreamResponse(
+        status=206,
+        headers={
+            **(headers or {}),
+            "Content-Range": f"bytes {start}-{last_byte}/{len(body)}",
+            "Content-Length": str(len(payload)),
+        },
+    )
+    await response.prepare(request)
+    for offset in range(0, len(payload), chunk_size):
+        await response.write(payload[offset : offset + chunk_size])
+        await asyncio.sleep(0)
+    await response.write_eof()
+    return response
+
+
+@pytest.mark.asyncio
+async def test_download_datasets_async_buffers_small_chunks_with_md5_and_single_range_retry(tmp_path: Path, monkeypatch):
+    capture_retry_delays(monkeypatch)
+    range_size = 1024 * 1024
+    monkeypatch.setattr(http_module, "DATASET_RANGE_SIZE", range_size)
+    dataset = os.urandom(2 * range_size + 12_345)
+    announced = {"x-md5": f'"{hashlib.md5(dataset).hexdigest()}"'}
+    write_sizes = _spy_aiofiles_writes(monkeypatch)
+    ranges: list[str] = []
+    failed_second_range = False
+
+    async def handle(request: web.Request) -> web.StreamResponse:
+        nonlocal failed_second_range
+        range_header = request.headers["Range"]
+        ranges.append(range_header)
+        if not failed_second_range and range_header == f"bytes={range_size}-{2 * range_size - 1}":
+            failed_second_range = True
+            return web.Response(status=500, text="temporary range failure")
+        return await _stream_range_response(request, dataset, chunk_size=16 * 1024, headers=announced)
+
+    async with _serve(handle) as api_url:
+        assert await _download_dataset_from(f"{api_url}/v1", tmp_path, verify_md5=True) == dataset
+
+    assert failed_second_range is True
+    assert ranges.count(f"bytes={range_size}-{2 * range_size - 1}") == 2
+    assert sum(write_sizes) == len(dataset)
+    # 2 MiB + 12,345 B streamed in ~120 paced 16 KiB chunks collapses into 5 buffered writes (4 x ~512 KiB + 12,345 B tail).
+    assert len(write_sizes) <= 6
+    assert any(size >= http_module.DOWNLOAD_WRITE_BUFFER_SIZE for size in write_sizes)
+    assert list(tmp_path.glob("*.unconfirmed")) == []
