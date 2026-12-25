@@ -16,6 +16,7 @@ from aiohttp.typedefs import StrOrURL
 logger = logging.getLogger(__name__)
 
 DATASET_RANGE_SIZE = 64 * 1024 * 1024
+DOWNLOAD_WRITE_BUFFER_SIZE = 512 * 1024
 # A dataset is rarely exported again while it downloads, so repeated mismatches mean another restart won't help.
 MAX_DATASET_RESTARTS = 3
 
@@ -143,6 +144,17 @@ def _get_retry_after_seconds(exc: urllib.error.HTTPError) -> Optional[int]:
     return int(retry_after) if retry_after.isdigit() else None
 
 
+async def _write_response_chunks(response: aiohttp.ClientResponse, temp_file) -> None:
+    buffer = bytearray()
+    async for chunk in response.content.iter_any():
+        buffer += chunk
+        if len(buffer) >= DOWNLOAD_WRITE_BUFFER_SIZE:
+            await temp_file.write(buffer)
+            buffer = bytearray()
+    if buffer:
+        await temp_file.write(buffer)
+
+
 async def _download(
     session: aiohttp.ClientSession,
     url: str,
@@ -179,8 +191,7 @@ async def _download(
 
         try:
             async with aiofiles.open(temp_path, "wb") as temp_file:
-                async for chunk in response.content.iter_any():
-                    await temp_file.write(chunk)
+                await _write_response_chunks(response, temp_file)
 
             os.replace(temp_path, final_path)
             if return_headers:
@@ -351,8 +362,7 @@ async def _download_dataset_range(
 
         async with aiofiles.open(temp_path, "wb" if start == 0 else "r+b") as temp_file:
             await temp_file.seek(start)
-            async for chunk in response.content.iter_any():
-                await temp_file.write(chunk)
+            await _write_response_chunks(response, temp_file)
 
         # Return the yarl.URL itself so reused storage ranges keep its original percent-encoding.
         return dataset_size, response.url if response.history else None, md5
