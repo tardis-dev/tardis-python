@@ -205,6 +205,9 @@ async def download_dataset_file(
     pathlib.Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
     temp_path = f"{dest_path}{secrets.token_hex(8)}.unconfirmed"
 
+    # Create the file before starting any threaded opens. After cancellation, a late r+b open
+    # cannot recreate the path that cleanup removed.
+    pathlib.Path(temp_path).touch(exist_ok=False)
     try:
         for restarts in range(MAX_DATASET_RESTARTS + 1):
             try:
@@ -349,8 +352,11 @@ async def _download_dataset_range(
         if expected_md5 is not None and md5 is not None and md5 != expected_md5:
             raise _DatasetMismatchError(f"Dataset MD5 changed from {expected_md5} to {md5} during download")
 
-        async with aiofiles.open(temp_path, "wb" if start == 0 else "r+b") as temp_file:
-            await temp_file.seek(start)
+        async with aiofiles.open(temp_path, "r+b") as temp_file:
+            if start == 0:
+                await temp_file.truncate(0)
+            else:
+                await temp_file.seek(start)
             async for chunk in response.content.iter_any():
                 await temp_file.write(chunk)
 

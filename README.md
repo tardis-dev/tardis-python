@@ -128,6 +128,10 @@ download_datasets(
 
 <br/>
 
+`download_datasets` and `download_datasets_async` download symbols in order by default. For many small files from one day and one data type, set `concurrent_symbols=True` to download distinct default filenames in batches. The first uncached file checks access on its own. Files and byte ranges share the `concurrency` limit (default 20).
+
+If a symbol fails, the current batch finishes, including retries, before the call raises the error. Storage redirects count the entire file toward your transfer limit. Keep the default order for large files, slow links or a tight transfer budget.
+
 ### Migration from `tardis-client`
 
 This package is the v3 API. Existing `tardis-client` and `tardis_dev.datasets.download()` users should migrate to the new top-level functions:

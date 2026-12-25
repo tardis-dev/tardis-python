@@ -4,11 +4,13 @@ import importlib
 import gzip
 import os
 import re
+import threading
 import urllib.error
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
+import aiofiles.threadpool
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -221,6 +223,170 @@ async def _download_dataset_from(endpoint: str, download_dir: Path, verify_md5: 
         verify_md5=verify_md5,
     )
     return (download_dir / "deribit_trades_2024-01-01_BTC-PERPETUAL.csv.gz").read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_single_day_shares_request_limit_across_files_and_ranges(tmp_path: Path, small_dataset_ranges):
+    active = peak = 0
+    files = []
+    overlap = asyncio.Event()
+    body = os.urandom(2 * DATASET_RANGE_SIZE + 100)
+
+    async def serve(request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            if request.headers["Range"].startswith("bytes=0-"):
+                files.append(request.path)
+                if len(files) == 3:
+                    overlap.set()
+                if len(files) == 2:
+                    await asyncio.wait_for(overlap.wait(), 3)
+            await asyncio.sleep(0.01)
+            return _range_response(request, body)
+        finally:
+            active -= 1
+
+    async with _serve(serve) as endpoint, asyncio.timeout(5):
+        await download_datasets_async(
+            "deribit",
+            ["trades"],
+            ["BTC", "ETH", "SOL", "XRP"],
+            "2024-01-01",
+            "2024-01-02",
+            endpoint=endpoint,
+            download_dir=str(tmp_path),
+            concurrent_symbols=True,
+            concurrency=2,
+        )
+    assert peak == 2
+    assert len(files) == 4
+    for symbol in ("BTC", "ETH", "SOL", "XRP"):
+        assert (tmp_path / f"deribit_trades_2024-01-01_{symbol}.csv.gz").read_bytes() == body
+
+
+@pytest.mark.asyncio
+async def test_single_day_checks_first_uncached_file_before_starting_more_requests(tmp_path: Path):
+    requests = []
+    (tmp_path / "deribit_trades_2024-01-01_BTC.csv.gz").write_bytes(b"existing")
+
+    async def serve(request):
+        requests.append(request.path)
+        return web.Response(status=401)
+
+    async with _serve(serve) as endpoint:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            await download_datasets_async(
+                "deribit",
+                ["trades"],
+                ["BTC", "ETH", "SOL", "XRP"],
+                "2024-01-01",
+                "2024-01-02",
+                endpoint=endpoint,
+                download_dir=str(tmp_path),
+                concurrent_symbols=True,
+            )
+    assert error.value.code == 401
+    assert requests == ["/deribit/trades/2024/01/01/ETH.csv.gz"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_symbols", [False, True])
+async def test_denied_symbol_stops_before_next_batch_but_keeps_started_files(tmp_path: Path, concurrent_symbols):
+    requests = []
+
+    async def serve(request):
+        symbol = request.path.split("/")[-1].split(".")[0]
+        requests.append(symbol)
+        if symbol == "ETH":
+            return web.Response(status=403)
+        if symbol == "SOL":
+            await asyncio.sleep(0.03)
+        return web.Response(body=symbol.encode())
+
+    async with _serve(serve) as endpoint:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            await download_datasets_async(
+                "deribit",
+                ["trades"],
+                ["BTC", "ETH", "SOL", "XRP"],
+                "2024-01-01",
+                "2024-01-02",
+                endpoint=endpoint,
+                download_dir=str(tmp_path),
+                concurrency=2,
+                concurrent_symbols=concurrent_symbols,
+            )
+    assert error.value.code == 403
+    assert sorted(requests) == (["BTC", "ETH", "SOL"] if concurrent_symbols else ["BTC", "ETH"])
+    if concurrent_symbols:
+        assert (tmp_path / "deribit_trades_2024-01-01_SOL.csv.gz").read_bytes() == b"SOL"
+    assert not list(tmp_path.glob("*.unconfirmed"))
+
+
+@pytest.mark.asyncio
+async def test_single_day_skips_second_symbol_with_same_filename(tmp_path: Path):
+    requests = []
+
+    async def serve(request):
+        requests.append(request.path)
+        return web.Response(body=request.path.encode())
+
+    async with _serve(serve) as endpoint:
+        await download_datasets_async(
+            "deribit",
+            ["trades"],
+            ["BTC", "ETH*USD", "ETH?USD"],
+            "2024-01-01",
+            "2024-01-02",
+            concurrent_symbols=True,
+            endpoint=endpoint,
+            download_dir=str(tmp_path),
+        )
+    assert len(requests) == 2
+    assert (tmp_path / "deribit_trades_2024-01-01_ETH-USD.csv.gz").read_text().endswith("ETH*USD.csv.gz")
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_open_leaves_no_partial_file(tmp_path: Path, monkeypatch):
+    opening = asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+    real_open = aiofiles.threadpool.sync_open
+
+    def slow_open(path, *args, **kwargs):
+        if "_ETH." in str(path):
+            loop.call_soon_threadsafe(opening.set)
+            assert resume.wait(3)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(aiofiles.threadpool, "sync_open", slow_open)
+
+    async def serve(request):
+        return web.Response(body=b"trades")
+
+    async with _serve(serve) as endpoint, asyncio.timeout(5):
+        task = asyncio.create_task(
+            download_datasets_async(
+                "deribit",
+                ["trades"],
+                ["BTC", "ETH", "SOL"],
+                "2024-01-01",
+                "2024-01-02",
+                concurrent_symbols=True,
+                endpoint=endpoint,
+                download_dir=str(tmp_path),
+            )
+        )
+        await opening.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not list(tmp_path.glob("*.unconfirmed"))
+    assert not (tmp_path / "deribit_trades_2024-01-01_ETH.csv.gz").exists()
 
 
 @pytest.mark.asyncio
