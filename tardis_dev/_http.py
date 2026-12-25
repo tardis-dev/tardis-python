@@ -7,6 +7,7 @@ import random
 import re
 import secrets
 import urllib.error
+from contextlib import AsyncExitStack
 from typing import Optional
 
 import aiofiles
@@ -298,7 +299,8 @@ async def _download_dataset_ranges(
     except BaseException:
         # Wait until the cancelled ranges stop, so a restart or cleanup never overlaps a range still writing.
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
 
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
@@ -349,7 +351,16 @@ async def _download_dataset_range(
         if expected_md5 is not None and md5 is not None and md5 != expected_md5:
             raise _DatasetMismatchError(f"Dataset MD5 changed from {expected_md5} to {md5} during download")
 
-        async with aiofiles.open(temp_path, "wb" if start == 0 else "r+b") as temp_file:
+        async with AsyncExitStack() as stack:
+            # Opening runs in a thread. It must finish before cancellation removes the temporary file.
+            file = aiofiles.open(temp_path, "wb" if start == 0 else "r+b")
+            opening = asyncio.create_task(stack.enter_async_context(file))
+            try:
+                temp_file = await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                await asyncio.gather(opening, return_exceptions=True)
+                raise
+
             await temp_file.seek(start)
             async for chunk in response.content.iter_any():
                 await temp_file.write(chunk)
