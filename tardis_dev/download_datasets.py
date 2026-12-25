@@ -219,10 +219,7 @@ async def _download_dataset_if_needed(
     http_proxy: Optional[str],
     verify_md5: bool,
 ) -> None:
-    url = (
-        f"{endpoint}/{exchange}/{data_type}/{date.strftime('%Y/%m/%d')}/"
-        f"{urllib.parse.quote(symbol, safe='')}.{format}.gz"
-    )
+    url = f"{endpoint}/{exchange}/{data_type}/{date.strftime('%Y/%m/%d')}/{urllib.parse.quote(symbol, safe='')}.{format}.gz"
     download_path = os.path.join(download_dir, get_filename(exchange, data_type, date, symbol, format))
 
     if skip_if_exists and os.path.exists(download_path):

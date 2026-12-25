@@ -1,6 +1,6 @@
-[tool.black]
+[tool.ruff]
 line-length = 125
-target-version = ["py311"]
+target-version = "py311"
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
@@ -43,7 +43,7 @@ Homepage = "https://github.com/tardis-dev/tardis-python"
 dev = [
     "pytest>=9.0.3,<10",
     "pytest-asyncio>=1.4.0,<2",
-    "black>=26.10.1,<27",
+    "ruff>=0.17.8,<0.18",
 ]
 
 [tool.uv]
