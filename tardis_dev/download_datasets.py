@@ -6,6 +6,7 @@ import unicodedata
 import urllib.parse
 from datetime import datetime, timedelta
 from functools import partial
+from itertools import islice
 from time import time
 from typing import Callable, Iterable, Literal, Optional, Sequence
 
@@ -36,6 +37,7 @@ def download_datasets(
     http_proxy: Optional[str] = None,
     format: Literal["csv"] = "csv",
     concurrency: int = 20,
+    concurrent_symbols: bool = False,
     get_filename: Callable[[str, str, datetime, str, str], str] = default_file_name,
     skip_if_exists: bool = True,
     verify_md5: bool = False,
@@ -57,6 +59,7 @@ def download_datasets(
                 http_proxy=http_proxy,
                 format=format,
                 concurrency=concurrency,
+                concurrent_symbols=concurrent_symbols,
                 get_filename=get_filename,
                 skip_if_exists=skip_if_exists,
                 verify_md5=verify_md5,
@@ -83,6 +86,7 @@ async def download_datasets_async(
     http_proxy: Optional[str] = None,
     format: Literal["csv"] = "csv",
     concurrency: int = 20,
+    concurrent_symbols: bool = False,
     get_filename: Callable[[str, str, datetime, str, str], str] = default_file_name,
     skip_if_exists: bool = True,
     verify_md5: bool = False,
@@ -130,17 +134,18 @@ async def download_datasets_async(
                 await asyncio.gather(*pending)
             except BaseException:
                 for task in pending:
-                    # A cancelled gather has already cancelled its children. Let their cleanup finish.
-                    if not task.cancelling():
-                        task.cancel()
+                    task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
                 raise
 
         # Custom names and symbols that sanitize to the same filename need ordered writes.
         if (
-            days_count_to_fetch == 1
+            concurrent_symbols
+            and days_count_to_fetch == 1
             and get_filename is default_file_name
             and concurrency > 1
+            and isinstance(data_types, Sequence)
+            and isinstance(symbols, Sequence)
             and len(data_types) == 1
             and len(symbols) > 2
         ):
@@ -152,7 +157,16 @@ async def download_datasets_async(
                 for symbol in remaining:
                     if await download(symbol=symbol, data_type=data_type, date=start_date):
                         break
-                await download_batch((symbol, data_type, start_date) for symbol in remaining)
+                # Redirects count the whole file towards the transfer limit. Keep the results of
+                # already charged downloads, but never start another batch after a failure.
+                while batch := list(islice(remaining, concurrency)):
+                    results = await asyncio.gather(
+                        *(download(symbol=s, data_type=data_type, date=start_date) for s in batch),
+                        return_exceptions=True,
+                    )
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
                 return
 
         for symbol in map(_normalize_symbol, symbols):

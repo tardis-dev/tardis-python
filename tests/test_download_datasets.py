@@ -257,6 +257,7 @@ async def test_single_day_shares_request_limit_across_files_and_ranges(tmp_path:
             "2024-01-02",
             endpoint=endpoint,
             download_dir=str(tmp_path),
+            concurrent_symbols=True,
             concurrency=2,
         )
     assert peak == 2
@@ -284,9 +285,44 @@ async def test_single_day_checks_first_uncached_file_before_starting_more_reques
                 "2024-01-02",
                 endpoint=endpoint,
                 download_dir=str(tmp_path),
+                concurrent_symbols=True,
             )
     assert error.value.code == 401
     assert requests == ["/deribit/trades/2024/01/01/ETH.csv.gz"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_symbols", [False, True])
+async def test_denied_symbol_stops_before_next_batch_but_keeps_started_files(tmp_path: Path, concurrent_symbols):
+    requests = []
+
+    async def serve(request):
+        symbol = request.path.split("/")[-1].split(".")[0]
+        requests.append(symbol)
+        if symbol == "ETH":
+            return web.Response(status=403)
+        if symbol == "SOL":
+            await asyncio.sleep(0.03)
+        return web.Response(body=symbol.encode())
+
+    async with _serve(serve) as endpoint:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            await download_datasets_async(
+                "deribit",
+                ["trades"],
+                ["BTC", "ETH", "SOL", "XRP"],
+                "2024-01-01",
+                "2024-01-02",
+                endpoint=endpoint,
+                download_dir=str(tmp_path),
+                concurrency=2,
+                concurrent_symbols=concurrent_symbols,
+            )
+    assert error.value.code == 403
+    assert sorted(requests) == (["BTC", "ETH", "SOL"] if concurrent_symbols else ["BTC", "ETH"])
+    if concurrent_symbols:
+        assert (tmp_path / "deribit_trades_2024-01-01_SOL.csv.gz").read_bytes() == b"SOL"
+    assert not list(tmp_path.glob("*.unconfirmed"))
 
 
 @pytest.mark.asyncio
@@ -304,6 +340,7 @@ async def test_single_day_skips_second_symbol_with_same_filename(tmp_path: Path)
             ["BTC", "ETH*USD", "ETH?USD"],
             "2024-01-01",
             "2024-01-02",
+            concurrent_symbols=True,
             endpoint=endpoint,
             download_dir=str(tmp_path),
         )
@@ -337,6 +374,7 @@ async def test_cancel_during_open_leaves_no_partial_file(tmp_path: Path, monkeyp
                 ["BTC", "ETH", "SOL"],
                 "2024-01-01",
                 "2024-01-02",
+                concurrent_symbols=True,
                 endpoint=endpoint,
                 download_dir=str(tmp_path),
             )
