@@ -126,8 +126,8 @@ async def test_download_datasets_async_cancels_pending_tasks_on_error(monkeypatc
     async def fake_create_session(api_key: str, timeout: int):
         return _FakeSession()
 
-    async def fake_download_dataset_if_needed(**kwargs):
-        day = kwargs["date"].day
+    async def fake_download_dataset_file(*, url: str, **kwargs):
+        day = int(url.split("/")[-2])
 
         if day in (1, 5):
             return
@@ -142,7 +142,7 @@ async def test_download_datasets_async_cancels_pending_tasks_on_error(monkeypatc
             raise
 
     monkeypatch.setattr(download_datasets_module, "create_session", fake_create_session)
-    monkeypatch.setattr(download_datasets_module, "_download_dataset_if_needed", fake_download_dataset_if_needed)
+    monkeypatch.setattr(download_datasets_module, "download_dataset_file", fake_download_dataset_file)
 
     with pytest.raises(RuntimeError, match="download failed"):
         await download_datasets_async(
@@ -206,6 +206,38 @@ async def _serve(handler):
         yield str(server.make_url("/")).rstrip("/")
     finally:
         await server.close()
+
+
+@pytest.mark.asyncio
+async def test_download_datasets_async_downloads_symbols_concurrently_within_the_limit(tmp_path: Path):
+    symbols = ["A", "B", "C", "D", "E", "F", "G", "H"]
+    active = 0
+    most_active = 0
+
+    async def handler(request: web.Request) -> web.Response:
+        nonlocal active, most_active
+        active += 1
+        most_active = max(most_active, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return web.Response(body=request.path.encode())
+
+    async with _serve(handler) as endpoint:
+        await download_datasets_async(
+            exchange="deribit",
+            data_types=["trades"],
+            symbols=symbols,
+            from_date="2024-01-01",
+            to_date="2024-01-02",
+            endpoint=endpoint,
+            download_dir=str(tmp_path),
+            concurrency=3,
+        )
+
+    assert most_active == 3
+    for symbol in symbols:
+        content = (tmp_path / f"deribit_trades_2024-01-01_{symbol}.csv.gz").read_text()
+        assert content == f"/deribit/trades/2024/01/01/{symbol}.csv.gz"
 
 
 async def _download_dataset_from(endpoint: str, download_dir: Path, verify_md5: bool = False) -> bytes:
