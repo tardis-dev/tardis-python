@@ -1,18 +1,15 @@
 import asyncio
-import logging
 import os
 import re
 import urllib.parse
 from datetime import datetime, timedelta
-from time import time
+from itertools import islice, product
 from typing import Callable, Literal, Optional, Sequence
 
 import dateutil.parser
 
 from tardis_dev._http import create_session, download_dataset_file
 from tardis_dev._options import DEFAULT_DATASETS_ENDPOINT
-
-logger = logging.getLogger(__name__)
 
 
 def default_file_name(exchange: str, data_type: str, date: datetime, symbol: str, format: str) -> str:
@@ -96,147 +93,46 @@ async def download_datasets_async(
             "Invalid 'from_date' and 'to_date' arguments combination. 'to_date' must be later than 'from_date'."
         )
 
+    # List every file once, with the last and the first day of each symbol and data type at the front.
+    dates = [start_date + timedelta(days=offset) for offset in range(days_count_to_fetch)]
+    dataset_symbols = dict.fromkeys(symbol.replace(":", "-").replace("/", "-").upper() for symbol in symbols)
+    files = product(dataset_symbols, dict.fromkeys(data_types), dates[-1:] + dates[:-1])
+
     # One limit for all files and their ranges, so splitting files into ranges doesn't add connections.
     request_slots = asyncio.Semaphore(concurrency)
     # Storage redirects get their own session, so the API key is never sent to storage.
     async with await create_session(api_key, timeout) as session, await create_session("", timeout) as storage_session:
-        for symbol in symbols:
-            normalized_symbol = _normalize_symbol(symbol)
 
-            for data_type in data_types:
-                logger.debug(
-                    "download started for %s %s %s from %s to %s",
-                    exchange,
-                    data_type,
-                    normalized_symbol,
-                    from_date,
-                    to_date,
-                )
+        async def download_files(files):
+            for symbol, data_type, date in files:
+                dest_path = os.path.join(download_dir, get_filename(exchange, data_type, date, symbol, format))
+                if skip_if_exists and os.path.exists(dest_path):
+                    continue
 
-                start_time = time()
-                if days_count_to_fetch > 1:
-                    await _download_dataset_if_needed(
-                        session=session,
-                        storage_session=storage_session,
-                        request_slots=request_slots,
-                        exchange=exchange,
-                        data_type=data_type,
-                        date=start_date + timedelta(days=days_count_to_fetch - 1),
-                        symbol=normalized_symbol,
-                        format=format,
-                        endpoint=endpoint,
-                        download_dir=download_dir,
-                        get_filename=get_filename,
-                        skip_if_exists=skip_if_exists,
-                        http_proxy=http_proxy,
-                        verify_md5=verify_md5,
-                    )
-
-                await _download_dataset_if_needed(
+                url_symbol = urllib.parse.quote(symbol, safe="")
+                await download_dataset_file(
                     session=session,
                     storage_session=storage_session,
+                    url=f"{endpoint}/{exchange}/{data_type}/{date:%Y/%m/%d}/{url_symbol}.{format}.gz",
+                    dest_path=dest_path,
                     request_slots=request_slots,
-                    exchange=exchange,
-                    data_type=data_type,
-                    date=start_date,
-                    symbol=normalized_symbol,
-                    format=format,
-                    endpoint=endpoint,
-                    download_dir=download_dir,
-                    get_filename=get_filename,
-                    skip_if_exists=skip_if_exists,
                     http_proxy=http_proxy,
                     verify_md5=verify_md5,
                 )
 
-                download_tasks = set()
-                try:
-                    for offset in range(1, days_count_to_fetch - 1):
-                        while len(download_tasks) >= concurrency:
-                            done, download_tasks = await asyncio.wait(download_tasks, return_when=asyncio.FIRST_COMPLETED)
-                            for task in done:
-                                task.result()
+        # Check access to both ends of the range before starting the rest.
+        await download_files(islice(files, 2))
 
-                        current_date = start_date + timedelta(days=offset)
-                        download_tasks.add(
-                            asyncio.create_task(
-                                _download_dataset_if_needed(
-                                    session=session,
-                                    storage_session=storage_session,
-                                    request_slots=request_slots,
-                                    exchange=exchange,
-                                    data_type=data_type,
-                                    date=current_date,
-                                    symbol=normalized_symbol,
-                                    format=format,
-                                    endpoint=endpoint,
-                                    download_dir=download_dir,
-                                    get_filename=get_filename,
-                                    skip_if_exists=skip_if_exists,
-                                    http_proxy=http_proxy,
-                                    verify_md5=verify_md5,
-                                )
-                            )
-                        )
+        # Every worker takes the next file from the same iterator.
+        workers = [asyncio.create_task(download_files(files)) for _ in range(concurrency)]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for worker in workers:
+                worker.cancel()
 
-                    await asyncio.gather(*download_tasks)
-                except BaseException:
-                    for task in download_tasks:
-                        task.cancel()
-
-                    await asyncio.gather(*download_tasks, return_exceptions=True)
-                    raise
-
-                logger.debug(
-                    "download finished for %s %s %s from %s to %s in %.2fs",
-                    exchange,
-                    data_type,
-                    normalized_symbol,
-                    from_date,
-                    to_date,
-                    time() - start_time,
-                )
-
-
-def _normalize_symbol(symbol: str) -> str:
-    return symbol.replace(":", "-").replace("/", "-").upper()
-
-
-async def _download_dataset_if_needed(
-    *,
-    session,
-    storage_session,
-    request_slots: asyncio.Semaphore,
-    exchange: str,
-    data_type: str,
-    date: datetime,
-    symbol: str,
-    format: str,
-    endpoint: str,
-    download_dir: str,
-    get_filename: Callable[[str, str, datetime, str, str], str],
-    skip_if_exists: bool,
-    http_proxy: Optional[str],
-    verify_md5: bool,
-) -> None:
-    url = (
-        f"{endpoint}/{exchange}/{data_type}/{date.strftime('%Y/%m/%d')}/"
-        f"{urllib.parse.quote(symbol, safe='')}.{format}.gz"
-    )
-    download_path = os.path.join(download_dir, get_filename(exchange, data_type, date, symbol, format))
-
-    if skip_if_exists and os.path.exists(download_path):
-        return
-
-    await download_dataset_file(
-        session=session,
-        storage_session=storage_session,
-        url=url,
-        dest_path=download_path,
-        request_slots=request_slots,
-        http_proxy=http_proxy,
-        verify_md5=verify_md5,
-    )
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
 
 
 def _parse_date(name: str, value: str) -> datetime:
