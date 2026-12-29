@@ -63,9 +63,8 @@ async def test_find_instrument_symbols_async_rejects_invalid_selector():
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
-async def test_get_instrument_info_async_returns_archived_bitmex_metadata():
-    result = await get_instrument_info_async("bitmex", symbol="XBTUSD")
+def test_get_instrument_info_returns_archived_bitmex_metadata():
+    result = get_instrument_info("bitmex", symbol="XBTUSD")
 
     assert result["id"] == "XBTUSD"
     assert result["datasetId"] == "XBTUSD"
@@ -79,8 +78,7 @@ async def test_get_instrument_info_async_returns_archived_bitmex_metadata():
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
-async def test_find_instrument_symbols_async_returns_archived_bitmex_symbols():
+def test_find_instrument_symbols_returns_archived_bitmex_symbols():
     filter_payload = {
         "baseCurrency": "BTC",
         "quoteCurrency": "USD",
@@ -90,7 +88,7 @@ async def test_find_instrument_symbols_async_returns_archived_bitmex_symbols():
         "active": False,
     }
 
-    assert await find_instrument_symbols_async(["bitmex"], filter_payload) == [{"exchange": "bitmex", "symbols": ["XBTUSD"]}]
-    assert await find_instrument_symbols_async(["bitmex"], filter_payload, selector="datasetId") == [
+    assert find_instrument_symbols(["bitmex"], filter_payload) == [{"exchange": "bitmex", "symbols": ["XBTUSD"]}]
+    assert find_instrument_symbols(["bitmex"], filter_payload, selector="datasetId") == [
         {"exchange": "bitmex", "symbols": ["XBTUSD"]}
     ]

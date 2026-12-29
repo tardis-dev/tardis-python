@@ -47,9 +47,8 @@ def test_default_file_name_sanitizes_symbol():
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
-async def test_download_datasets_async_downloads_live_file(tmp_path: Path):
-    await download_datasets_async(
+def test_download_datasets_downloads_live_file(tmp_path: Path):
+    download_datasets(
         exchange=LIVE_DATASET_EXCHANGE,
         data_types=[LIVE_DATASET_TYPE],
         symbols=[LIVE_DATASET_SYMBOL.lower()],

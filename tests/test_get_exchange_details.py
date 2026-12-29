@@ -1,12 +1,11 @@
 import pytest
 
-from tardis_dev import get_exchange_details, get_exchange_details_async
+from tardis_dev import get_exchange_details
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
-async def test_get_exchange_details_async_returns_live_json():
-    result = await get_exchange_details_async("deribit")
+def test_get_exchange_details_returns_live_json():
+    result = get_exchange_details("deribit")
 
     assert result["id"] == "deribit"
     assert result["name"] == "Deribit"
