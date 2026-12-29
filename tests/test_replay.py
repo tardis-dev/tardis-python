@@ -395,6 +395,27 @@ async def test_fetch_data_to_replay_cancels_first_slice_when_last_fails(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_replay_raises_when_fetch_finishes_without_expected_slice(monkeypatch, tmp_path: Path):
+    async def fake_fetch_data_to_replay(**kwargs):
+        return None
+
+    monkeypatch.setattr(replay_module, "_fetch_data_to_replay", fake_fetch_data_to_replay)
+
+    async def consume():
+        async for _ in replay(
+            exchange=LIVE_REPLAY_EXCHANGE,
+            from_date=LIVE_REPLAY_FROM,
+            to_date=LIVE_REPLAY_TO,
+            filters=_live_replay_filters(),
+            cache_dir=str(tmp_path),
+        ):
+            pass
+
+    with pytest.raises(RuntimeError, match="without slice"):
+        await asyncio.wait_for(consume(), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_replay_wakes_consumer_for_interior_slice_before_fetch_finishes(tmp_path: Path):
     yielded_minute_one = asyncio.Event()
 
