@@ -1,25 +1,16 @@
 import pytest
 
-from tardis_dev import get_exchange_details, get_exchange_details_async
+from tardis_dev import get_exchange_details
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
-async def test_get_exchange_details_async_returns_live_json():
-    result = await get_exchange_details_async("deribit")
+def test_get_exchange_details_returns_live_json():
+    result = get_exchange_details("bitmex")
 
-    assert result["id"] == "deribit"
-    assert result["name"] == "Deribit"
+    assert result["id"] == "bitmex"
+    assert result["name"] == "BitMEX"
     assert "datasets" in result
-    assert "trades" in result["availableChannels"]
-
-
-@pytest.mark.live
-def test_get_exchange_details_sync_wrapper_runs_on_live_data():
-    result = get_exchange_details("deribit")
-
-    assert result["id"] == "deribit"
-    assert result["name"] == "Deribit"
+    assert "trade" in result["availableChannels"]
 
 
 @pytest.mark.asyncio

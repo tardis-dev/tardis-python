@@ -41,7 +41,7 @@ jobs:
         run: uv run black --check tardis_dev tests
 
       - name: Run Tests
-        run: uv run pytest tests/ -q -m "not live"
+        run: uv run pytest tests/ -q
 
       - name: Run Import Smoke Test
         run: |
